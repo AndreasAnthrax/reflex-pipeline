@@ -87,7 +87,7 @@ Consumes PILOT WATCH artifacts, runs its own scheduled pulls, gates everything, 
 | `gates.py` | built-in gates: `always`, `names_ticker`, `regex:`, `title_contains:` |
 | `handlers/*.py` | per-lane logic — stdin JSON → stdout `{note}` \| `{skip}` |
 | `recall.py` | memory — tees every fired signal into `state/recall.db` |
-| `watchdog.py` | independent launchd job — alerts if no cycle in >60 min |
+| `watchdog.py` | independent launchd job — alerts if no cycle in >60 min, or if >15% of watches are degraded |
 
 **Add a watcher = add a lane + a handler script.** No engine change.
 
@@ -246,29 +246,88 @@ invokes. "Gated" here means *gated by code*, not *gated by a person*.
 
 ---
 
+## The 12-day silent outage (2026-08-25)
+
+Audited on 2026-08-25, the pipeline had been half-dead since **2026-08-13** while the watchdog
+posted "✅ RADAR healthy" every single day. Ten of 55 watches — every `sector_etf_momentum_*`
+scrape — were failing with `Connection refused`, the `visual` lane hadn't produced a PNG in 12
+days, and `sector-momentum` had simply received nothing. **Nothing errored. It just went quiet.**
+
+Four independent failures were stacked, none of which reported anything:
+
+| # | Failure | Why it was silent |
+|---|---|---|
+| 1 | `node@22` binary broken — dangling `libsimdutf.31.dylib` symlink into the removed simdutf 8.0.0 keg | `node` exited before printing; the self-heal `nohup`'d it to a log nobody read |
+| 2 | `run_radar.sh` pinned camofox's PATH to `Cellar/node@22/**22.22.0**/bin` — a **hardcoded patch version** | brew bumped to 22.23.2, the path vanished, `npm start` never ran, self-heal "succeeded" |
+| 3 | Camoufox browser binary missing from `~/Library/Caches/camoufox/` | the restore hook is `npx camoufox-js fetch \|\| true` — failure is swallowed by design |
+| 4 | `better-sqlite3` compiled for the wrong Node ABI (127 vs 147) | server-side only; never surfaced to a caller |
+
+### Fixes applied
+
+- **`run_radar.sh`** → `NODE22="/opt/homebrew/opt/node@22/bin"`, the version-independent `opt`
+  symlink. A patch bump can no longer break it.
+- **`brew reinstall node@22`** to repair the dylib, then `prebuild-install` to restore the
+  `better-sqlite3` binding without a source build.
+- **Camoufox browser refetched** into the cache.
+- **`watchdog.py` gained starvation detection** — see below.
+- **`radar.py` dry-run made non-destructive** — see below.
+
+Verified after the fix: `checked=55 changed=4 first_seen=0 unchanged=51 **degraded=0**`, with
+`sector_etf_momentum_*` artifacts written for the first time in 12 days.
+
+### The watchdog blind spot — closed
+
+The watchdog measured **liveness**, not **health**: it checked only that a cycle had *written a log
+line*. A cycle in which every sensor failed was byte-for-byte indistinguishable from a quiet news
+day. It now also reads PILOT WATCH's own poll log and alerts when the sensory half is degraded:
+
+```python
+DEGRADED_PCT_ALERT = 0.15   # >15% of watches failing is a real fault, not feed noise
+starved = checked > 0 and deg_pct > DEGRADED_PCT_ALERT
+```
+
+`starved` is **edge-triggered independently of `stalled`** — a starved cycle is still a cycle, so
+the old staleness check stayed `False` and reported healthy forever. It fires ⚠️ **RADAR STARVED**
+once per outage and ✅ once on recovery, never every tick.
+
+### Dry-run is now actually read-only
+
+`radar.py` wrote `seen.json` unconditionally, so a dry run added every key to the dedupe set and
+the next **real** run treated those signals as already-posted and stayed silent. *Debugging the
+pipeline permanently suppressed the thing you were debugging.* Now gated:
+
+```python
+if args.send:
+    SEEN.write_text(json.dumps(sorted(seen)))
+```
+
+Handlers still execute in dry-run — that remains a documented caveat, not a fix.
+
+### The actual lesson
+
+**In a decoupled sense→act pipeline, a starved actuator is indistinguishable from a calm world.**
+The synapse is the safety property *and* the blind spot: because PILOT WATCH cannot act and RADAR
+cannot sense, neither half can tell you the other one died. Health has to be measured *across* the
+synapse, or silence will always read as good news.
+
+---
+
 ## Known issues
 
-Verified against the running system on 2026-08-25.
+Remaining as of 2026-08-25, after the fixes above.
 
-- **Both loopback organs are DOWN.** camofox `:9377` and the PolyLLM shim `:8765` both refuse
-  connections. The self-heal in `run_radar.sh` fires every cycle and fails silently.
-- **`visual` lane broken ~12 days** — all targets degraded; newest PNG is dated 2026-08-13.
-- **10 of 55 watches starve `sector-momentum`** — every `sector_etf_momentum_*` scrape watch fails
-  with `Connection refused`. The lane never errors; it just receives nothing. **Silent starvation
-  is the failure mode to watch for in this architecture.**
-- **`news-radar` skips** while `:8765` is down; the gbrain embed step is a silent no-op.
-- **The watchdog reports all-green regardless.** It only checks that a log line was *written*, not
-  that any lane succeeded. A cycle where every lane skips looks identical to a healthy one. It also
-  does not monitor the seven variants at all — those cycles are entirely unwatched.
-- **`--send` is not the only side effect.** Without it, gates still run, handlers still execute
-  (including paper trades and file writes), and **dedupe keys are still written to `seen.json`** —
-  so a dry run permanently suppresses the next real post of the same key. The RADAR README claims
-  the default is a clean dry-run. It isn't.
 - **An unknown gate name returns `pass: False`** — a typo in `lanes.yaml` silently kills a lane.
+- **The watchdog does not monitor the seven variants at all** — those cycles are entirely unwatched.
+  Only the primary RADAR loop has a heartbeat.
+- **Dry-run still executes handlers** — gates run, handlers run (including paper trades and file
+  writes). Only the Discord post and the `seen.json` write are gated behind `--send`.
 - **`seen.json` grows unbounded** (1,251 keys, no TTL). The 14d/30d prune covers PILOT artifacts
   only, not RADAR's own logs — `runner.log` is 9.9 MB.
 - **`com.observer.geo.autotrigger` is a vestigial name** — it now runs the full `run_radar.sh`, and
   still logs into a `market-observer-readonly` cache dir.
+- **Self-heal failures are still only visible in logs.** `run_radar.sh` restarts camofox and the
+  PolyLLM shim best-effort; if a restart fails, the cycle continues. The starvation alert is now
+  the backstop, but the restart itself still doesn't page.
 
 ---
 
