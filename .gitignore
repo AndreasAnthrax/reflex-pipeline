@@ -1,0 +1,26 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+openclaw.json
+cookies.txt
+
+# Runtime state
+state/
+artifacts/
+snapshots/
+logs/
+*.sqlite
+*.db
+
+# Backups
+*.bak
+*.bak-*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# OS
+.DS_Store
