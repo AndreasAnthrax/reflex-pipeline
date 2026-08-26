@@ -316,6 +316,14 @@ synapse, or silence will always read as good news.
 
 Remaining as of 2026-08-25, after the fixes above.
 
+- **🔴 The `central-bank` lane has been crashing since 2026-08-17.** 14 tracebacks
+  at `handlers/centralbank.py` line 59 sit in `state/runner.log`. Root cause is
+  outside RADAR: a *different* agent deleted `~/.openclaw/osint` — 2.0 GB of live
+  venvs including the `langextract` grounding engine the handler shells out to.
+  RADAR caught every failure and recorded `{"skipped": "Traceback..."}`, which is
+  correct isolation and exactly why nobody saw it. **Handler tracebacks should
+  page after the second identical one; today they are silent forever.**
+  ([post-mortem](https://github.com/AndreasAnthrax/openclaw-fleet/blob/main/docs/POSTMORTEM-2026-08-17-osint-deletion.md))
 - **An unknown gate name returns `pass: False`** — a typo in `lanes.yaml` silently kills a lane.
 - **The watchdog does not monitor the seven variants at all** — those cycles are entirely unwatched.
   Only the primary RADAR loop has a heartbeat.
